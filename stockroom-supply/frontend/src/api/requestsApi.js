@@ -14,9 +14,10 @@ export async function fetchMaterials() {
   return parseResponse(await fetch("/api/materials"));
 }
 
-export async function fetchRequests({ status = "" } = {}) {
+export async function fetchRequests({ status = "", month = "" } = {}) {
   const params = new URLSearchParams();
   if (status) params.set("status", status);
+  if (month) params.set("month", month);
   const query = params.toString();
   return parseResponse(await fetch(`/api/requests${query ? `?${query}` : ""}`));
 }
@@ -27,6 +28,14 @@ export async function createRequest(payload) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    })
+  );
+}
+
+export async function approveRequest(id) {
+  return parseResponse(
+    await fetch(`/api/requests/${id}/approve`, {
+      method: "POST",
     })
   );
 }

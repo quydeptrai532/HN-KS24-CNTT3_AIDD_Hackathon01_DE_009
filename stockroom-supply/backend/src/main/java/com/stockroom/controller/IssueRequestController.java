@@ -19,13 +19,20 @@ public class IssueRequestController {
   }
 
   @GetMapping
-  public Map<String, List<IssueRequest>> listRequests(@RequestParam(required = false) String status) {
-    return Map.of("requests", issueRequestService.listRequests(status));
+  public Map<String, List<IssueRequest>> listRequests(
+      @RequestParam(required = false) String status,
+      @RequestParam(required = false) String month) {
+    return Map.of("requests", issueRequestService.listRequests(status, month));
   }
 
   @PostMapping
   public ResponseEntity<Map<String, IssueRequest>> createRequest(@RequestBody CreateIssueRequest request) {
     IssueRequest created = issueRequestService.createRequest(request);
     return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("request", created));
+  }
+
+  @PostMapping("/{id}/approve")
+  public Map<String, IssueRequest> approveRequest(@PathVariable Long id) {
+    return Map.of("request", issueRequestService.approveRequest(id));
   }
 }

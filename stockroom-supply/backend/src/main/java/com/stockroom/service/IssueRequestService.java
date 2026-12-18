@@ -8,6 +8,7 @@ import com.stockroom.model.RequestStatus;
 import com.stockroom.repository.IssueRequestRepository;
 import com.stockroom.repository.MaterialRepository;
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
@@ -44,11 +45,22 @@ public class IssueRequestService {
     }
   }
 
+  public YearMonth parseStrictMonth(String rawMonth, String fieldName) {
+    if (rawMonth == null || !rawMonth.matches("^\\d{4}-\\d{2}$")) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, fieldName + " must be a valid YYYY-MM month");
+    }
+    try {
+      return YearMonth.parse(rawMonth);
+    } catch (DateTimeParseException ex) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, fieldName + " is not a valid month");
+    }
+  }
+
   public List<Material> listMaterials() {
     return materialRepository.findAllByOrderByIdAsc();
   }
 
-  public List<IssueRequest> listRequests(String statusFilter) {
+  public List<IssueRequest> listRequests(String statusFilter, String monthFilter) {
     RequestStatus status = null;
     if (statusFilter != null && !statusFilter.isEmpty()) {
       try {
@@ -57,13 +69,28 @@ public class IssueRequestService {
         throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid status filter");
       }
     }
+    YearMonth month = null;
+    if (monthFilter != null && !monthFilter.isEmpty()) {
+      month = parseStrictMonth(monthFilter, "month");
+    }
 
     List<IssueRequest> requests = issueRequestRepository.findAllByOrderByIdAsc();
     if (status != null) {
       final RequestStatus targetStatus = status;
       requests = requests.stream().filter(r -> r.getStatus() == targetStatus).toList();
     }
+    if (month != null) {
+      final YearMonth targetMonth = month;
+      requests = requests.stream()
+          .filter(r -> YearMonth.from(r.getNeededDate()).equals(targetMonth))
+          .toList();
+    }
     return requests;
+  }
+
+  private IssueRequest findRequest(Long requestId) {
+    return issueRequestRepository.findById(requestId)
+        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Request not found"));
   }
 
   public IssueRequest createRequest(CreateIssueRequest payload) {
@@ -83,6 +110,11 @@ public class IssueRequestService {
     if (quantity == null || quantity < 1) {
       throw new ApiException(HttpStatus.BAD_REQUEST, "quantity must be a whole number >= 1");
     }
+    if (quantity % material.getPackSize() != 0) {
+      throw new ApiException(
+          HttpStatus.BAD_REQUEST,
+          "quantity must be a multiple of packSize (" + material.getPackSize() + ")");
+    }
     if (quantity > material.getStockQuantity()) {
       throw new ApiException(HttpStatus.CONFLICT, "Not enough stock for this material");
     }
@@ -95,6 +127,18 @@ public class IssueRequestService {
     request.setUnitPrice(material.getUnitPrice());
     request.setBaseAmount(quantity * material.getUnitPrice());
     request.setStatus(RequestStatus.PENDING);
+    return issueRequestRepository.save(request);
+  }
+
+  public IssueRequest approveRequest(Long requestId) {
+    IssueRequest request = findRequest(requestId);
+    if (request.getStatus() != RequestStatus.PENDING) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only PENDING requests can be approved");
+    }
+    if (request.getNeededDate().isBefore(getToday())) {
+      throw new ApiException(HttpStatus.CONFLICT, "The needed date has passed");
+    }
+    request.setStatus(RequestStatus.APPROVED);
     return issueRequestRepository.save(request);
   }
 }
