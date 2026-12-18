@@ -9,11 +9,14 @@ import com.stockroom.exception.ApiException;
 import com.stockroom.model.IssueRequest;
 import com.stockroom.model.Material;
 import com.stockroom.model.MaterialCategory;
+import com.stockroom.model.QuantityIncreaseLog;
 import com.stockroom.model.RequestStatus;
 import com.stockroom.repository.IssueRequestRepository;
 import com.stockroom.repository.MaterialRepository;
+import com.stockroom.repository.QuantityIncreaseLogRepository;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,11 +33,15 @@ class IssueRequestServiceTest {
   @Mock
   private MaterialRepository materialRepository;
 
+  @Mock
+  private QuantityIncreaseLogRepository quantityIncreaseLogRepository;
+
   private IssueRequestService service;
 
   @BeforeEach
   void setUp() {
-    service = new IssueRequestService(issueRequestRepository, materialRepository, "2026-12-18");
+    service = new IssueRequestService(
+        issueRequestRepository, materialRepository, quantityIncreaseLogRepository, "2026-12-18");
   }
 
   private Material material(Long id, MaterialCategory category, int packSize, int unitPrice, int stock) {
@@ -140,5 +147,71 @@ class IssueRequestServiceTest {
         assertThrows(ApiException.class, () -> service.approveRequest(4L)).getStatus());
     assertEquals(HttpStatus.NOT_FOUND,
         assertThrows(ApiException.class, () -> service.approveRequest(999L)).getStatus());
+  }
+
+  @Test
+  void calculateIncreaseFeeAppliesTieredDiscounts() {
+    assertEquals(60000, IssueRequestService.calculateIncreaseFee(6000, 10));
+    assertEquals(120000, IssueRequestService.calculateIncreaseFee(6000, 20));
+    assertEquals(120000 + 54000, IssueRequestService.calculateIncreaseFee(6000, 30));
+    assertEquals(276000, IssueRequestService.calculateIncreaseFee(6000, 50));
+  }
+
+  @Test
+  void increaseQuantityPersistsLogAndEnforcesLimitsAndStock() {
+    Material cartridge = material(8L, MaterialCategory.IT, 1, 1150000, 12);
+    IssueRequest req6 = request(6L, cartridge, "2026-12-28", 6, RequestStatus.PENDING);
+
+    when(issueRequestRepository.findById(6L)).thenReturn(Optional.of(req6));
+    when(issueRequestRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+    when(quantityIncreaseLogRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+    when(quantityIncreaseLogRepository.findByRequestIdOrderByIdAsc(6L)).thenReturn(List.of(new QuantityIncreaseLog()));
+
+    // Exceeds stock (13 > 12) -> 409, quantity unchanged
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(6L, 13)).getStatus());
+    assertEquals(6, req6.getQuantity());
+
+    // Equal to stock (12 == 12) -> succeeds
+    Map<String, Object> result = service.increaseQuantity(6L, 12);
+    assertEquals(12, req6.getQuantity());
+    assertEquals(1, req6.getModifyCount());
+    assertEquals(6900000, result.get("fee"));
+
+    // 4th modification blocked -> 409
+    req6.setModifyCount(3);
+    cartridge.setStockQuantity(20);
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(6L, 13)).getStatus());
+
+    // Missing request -> 404
+    when(issueRequestRepository.findById(999L)).thenReturn(Optional.empty());
+    assertEquals(HttpStatus.NOT_FOUND,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(999L, 10)).getStatus());
+  }
+
+  @Test
+  void increaseQuantityValidatesInputsStatusAndPastDates() {
+    Material paper = material(1L, MaterialCategory.OFFICE, 5, 72000, 150);
+    IssueRequest active = request(1L, paper, "2026-12-18", 20, RequestStatus.APPROVED);
+    IssueRequest past = request(3L, paper, "2026-12-17", 20, RequestStatus.PENDING);
+    IssueRequest issued = request(13L, paper, "2026-12-20", 20, RequestStatus.ISSUED);
+
+    when(issueRequestRepository.findById(1L)).thenReturn(Optional.of(active));
+    when(issueRequestRepository.findById(3L)).thenReturn(Optional.of(past));
+    when(issueRequestRepository.findById(13L)).thenReturn(Optional.of(issued));
+
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(1L, null)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(1L, 20)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(1L, 22)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(1L, 85)).getStatus());
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(3L, 25)).getStatus());
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(13L, 25)).getStatus());
   }
 }

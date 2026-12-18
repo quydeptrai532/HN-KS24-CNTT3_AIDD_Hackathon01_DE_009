@@ -45,3 +45,6 @@ th { background: #f1f5f9; }
 .banner { padding: 10px; border-radius: 6px; margin-bottom: 12px; }
 .banner.ok { background: #dcfce7; color: #166534; }
 .banner.err { background: #fee2e2; color: #991b1b; }
+.actions-cell { display: flex; flex-wrap: wrap; gap: 6px; }
+.card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.card-header h3 { margin: 0; }

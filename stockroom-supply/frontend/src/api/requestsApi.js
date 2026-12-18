@@ -39,3 +39,17 @@ export async function approveRequest(id) {
     })
   );
 }
+
+export async function fetchRequestDetail(id) {
+  return parseResponse(await fetch(`/api/requests/${id}`));
+}
+
+export async function increaseQuantity(id, newQuantity) {
+  return parseResponse(
+    await fetch(`/api/requests/${id}/increase`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ newQuantity }),
+    })
+  );
+}
