@@ -6,6 +6,7 @@ import static org.mockito.Mockito.*;
 
 import com.stockroom.dto.CreateIssueRequest;
 import com.stockroom.exception.ApiException;
+import com.stockroom.model.DeliveryType;
 import com.stockroom.model.IssueRequest;
 import com.stockroom.model.Material;
 import com.stockroom.model.MaterialCategory;
@@ -213,5 +214,104 @@ class IssueRequestServiceTest {
         assertThrows(ApiException.class, () -> service.increaseQuantity(3L, 25)).getStatus());
     assertEquals(HttpStatus.CONFLICT,
         assertThrows(ApiException.class, () -> service.increaseQuantity(13L, 25)).getStatus());
+  }
+
+  @Test
+  void calculateFeesFollowFloorMinimumAndFreeDeliveryThreshold() {
+    assertEquals(24000, IssueRequestService.calculateHandlingFee(1234000));
+    assertEquals(10000, IssueRequestService.calculateHandlingFee(420000));
+    assertEquals(30000, IssueRequestService.calculateHandlingFee(1500000));
+
+    assertEquals(0, IssueRequestService.calculateDeliveryFee(DeliveryType.PICKUP, 420000));
+    assertEquals(30000, IssueRequestService.calculateDeliveryFee(DeliveryType.DOOR, 420000));
+    assertEquals(0, IssueRequestService.calculateDeliveryFee(DeliveryType.DOOR, 1500000));
+  }
+
+  @Test
+  void issueRequestDeductsStockAndBlocksInsufficientStockAndSubsequentMutations() {
+    Material tissue = material(5L, MaterialCategory.CLEANING, 10, 6000, 400);
+    IssueRequest approved = request(5L, tissue, "2026-12-23", 100, RequestStatus.APPROVED);
+
+    Material gloves = material(6L, MaterialCategory.CLEANING, 2, 18000, 30);
+    IssueRequest insufficient = request(8L, gloves, "2026-12-24", 40, RequestStatus.APPROVED);
+
+    IssueRequest pending = request(1L, tissue, "2026-12-18", 20, RequestStatus.PENDING);
+
+    when(issueRequestRepository.findById(5L)).thenReturn(Optional.of(approved));
+    when(issueRequestRepository.findById(8L)).thenReturn(Optional.of(insufficient));
+    when(issueRequestRepository.findById(1L)).thenReturn(Optional.of(pending));
+    when(issueRequestRepository.findById(999L)).thenReturn(Optional.empty());
+    when(materialRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+    when(issueRequestRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+    // Invalid delivery type -> 400
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.issueRequest(5L, "EXPRESS")).getStatus());
+
+    // Non-APPROVED -> 409; missing -> 404
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.issueRequest(1L, "PICKUP")).getStatus());
+    assertEquals(HttpStatus.NOT_FOUND,
+        assertThrows(ApiException.class, () -> service.issueRequest(999L, "PICKUP")).getStatus());
+
+    // Custom rule: insufficient stock -> 409, status & stock unchanged
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.issueRequest(8L, "DOOR")).getStatus());
+    assertEquals(RequestStatus.APPROVED, insufficient.getStatus());
+    assertEquals(30, gloves.getStockQuantity());
+
+    // Valid issue (DOOR, subtotal 600,000 -> handling 12,000, delivery 30,000, total 642,000)
+    IssueRequest issued = service.issueRequest(5L, "DOOR");
+    assertEquals(RequestStatus.ISSUED, issued.getStatus());
+    assertEquals(DeliveryType.DOOR, issued.getDeliveryType());
+    assertEquals(12000, issued.getHandlingFee());
+    assertEquals(30000, issued.getDeliveryFee());
+    assertEquals(642000, issued.getTotalAmount());
+    assertEquals(LocalDate.of(2026, 12, 18), issued.getIssuedDate());
+    assertEquals(300, tissue.getStockQuantity());
+
+    // Cannot approve or increase after ISSUED
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.approveRequest(5L)).getStatus());
+    assertEquals(HttpStatus.CONFLICT,
+        assertThrows(ApiException.class, () -> service.increaseQuantity(5L, 110)).getStatus());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void monthlyReportGroupsAllThreeCategoriesForExactYearAndMonth() {
+    Material paper = material(1L, MaterialCategory.OFFICE, 5, 72000, 150);
+    Material mouse = material(7L, MaterialCategory.IT, 1, 250000, 25);
+
+    IssueRequest rDec2026 = request(13L, paper, "2026-12-02", 40, RequestStatus.ISSUED);
+    rDec2026.setIssuedDate(LocalDate.of(2026, 12, 2));
+    rDec2026.setTotalAmount(2937000);
+
+    IssueRequest rDec2025 = request(20L, paper, "2025-12-10", 50, RequestStatus.ISSUED);
+    rDec2025.setIssuedDate(LocalDate.of(2025, 12, 10));
+    rDec2025.setTotalAmount(3672000);
+
+    IssueRequest rDec2026It = request(18L, mouse, "2026-12-16", 4, RequestStatus.ISSUED);
+    rDec2026It.setIssuedDate(LocalDate.of(2026, 12, 16));
+    rDec2026It.setTotalAmount(1050000);
+
+    when(issueRequestRepository.findAllByOrderByIdAsc()).thenReturn(List.of(rDec2026, rDec2025, rDec2026It));
+
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.getMonthlyReport(null)).getStatus());
+    assertEquals(HttpStatus.BAD_REQUEST,
+        assertThrows(ApiException.class, () -> service.getMonthlyReport("2026-13")).getStatus());
+
+    Map<String, Object> report = service.getMonthlyReport("2026-12");
+    assertEquals(2, report.get("totalRequests"));
+    assertEquals(3987000, report.get("totalAmount"));
+    List<Map<String, Object>> categories = (List<Map<String, Object>>) report.get("categories");
+    assertEquals(3, categories.size());
+    assertEquals("OFFICE", categories.get(0).get("category"));
+    assertEquals(40, categories.get(0).get("totalQuantity"));
+    assertEquals("CLEANING", categories.get(1).get("category"));
+    assertEquals(0, categories.get(1).get("requestCount"));
+    assertEquals("IT", categories.get(2).get("category"));
+    assertEquals(1050000, categories.get(2).get("totalAmount"));
   }
 }

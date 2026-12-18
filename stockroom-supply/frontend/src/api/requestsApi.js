@@ -53,3 +53,19 @@ export async function increaseQuantity(id, newQuantity) {
     })
   );
 }
+
+export async function issueRequest(id, deliveryType) {
+  return parseResponse(
+    await fetch(`/api/requests/${id}/issue`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deliveryType }),
+    })
+  );
+}
+
+export async function fetchMonthlyReport(month) {
+  const params = new URLSearchParams();
+  if (month) params.set("month", month);
+  return parseResponse(await fetch(`/api/reports/monthly?${params.toString()}`));
+}

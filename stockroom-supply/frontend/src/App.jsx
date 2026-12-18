@@ -4,9 +4,11 @@ import {
   createRequest,
   fetchHealth,
   fetchMaterials,
+  fetchMonthlyReport,
   fetchRequestDetail,
   fetchRequests,
   increaseQuantity,
+  issueRequest,
 } from "./api/requestsApi";
 
 const INITIAL_FORM = {
@@ -41,17 +43,23 @@ export default function App() {
   const [increaseTarget, setIncreaseTarget] = useState(null);
   const [newQuantityInput, setNewQuantityInput] = useState("");
   const [historyModal, setHistoryModal] = useState(null);
+  const [issueTarget, setIssueTarget] = useState(null);
+  const [deliveryTypeInput, setDeliveryTypeInput] = useState("PICKUP");
+  const [reportMonth, setReportMonth] = useState("2026-12");
+  const [report, setReport] = useState(null);
 
-  async function refreshList(nextFilters = filters) {
+  async function refreshList(nextFilters = filters, nextReportMonth = reportMonth) {
     try {
-      const [healthData, requestsData, materialsData] = await Promise.all([
+      const [healthData, requestsData, materialsData, reportData] = await Promise.all([
         fetchHealth(),
         fetchRequests(nextFilters),
         fetchMaterials(),
+        nextReportMonth ? fetchMonthlyReport(nextReportMonth) : Promise.resolve(null),
       ]);
       setToday(healthData.today);
       setRequests(requestsData.requests);
       setMaterials(materialsData.materials);
+      if (reportData) setReport(reportData);
     } catch (err) {
       setBanner({ type: "err", text: err.message });
     }
@@ -117,6 +125,39 @@ export default function App() {
     try {
       const data = await fetchRequestDetail(request.id);
       setHistoryModal({ request: data.request, history: data.history || [] });
+    } catch (err) {
+      setBanner({ type: "err", text: err.message });
+    }
+  }
+
+  function openIssueForm(request) {
+    setIssueTarget(request);
+    setDeliveryTypeInput("PICKUP");
+  }
+
+  async function handleIssueSubmit(event) {
+    event.preventDefault();
+    if (!issueTarget) return;
+    try {
+      const data = await issueRequest(issueTarget.id, deliveryTypeInput);
+      const req = data.request;
+      setBanner({
+        type: "ok",
+        text: `Đã xuất kho yêu cầu #${req.id} (${req.deliveryType}) – Phí QL: ${money(req.handlingFee)}, Phí giao: ${money(req.deliveryFee)}, Tổng: ${money(req.totalAmount)}`,
+      });
+      setIssueTarget(null);
+      await refreshList();
+    } catch (err) {
+      setBanner({ type: "err", text: err.message });
+    }
+  }
+
+  async function handleReportMonthChange(nextMonth) {
+    setReportMonth(nextMonth);
+    if (!nextMonth) return;
+    try {
+      const reportData = await fetchMonthlyReport(nextMonth);
+      setReport(reportData);
     } catch (err) {
       setBanner({ type: "err", text: err.message });
     }
@@ -199,7 +240,7 @@ export default function App() {
         <table>
           <thead>
             <tr>
-              <th>ID</th><th>Vật tư</th><th>Phòng ban</th><th>Ngày cần</th><th>Số lượng</th><th>Lần tăng</th><th>Tạm tính</th><th>Trạng thái</th><th>Thao tác</th>
+              <th>ID</th><th>Vật tư</th><th>Phòng ban</th><th>Ngày cần</th><th>Số lượng</th><th>Lần tăng</th><th>Tạm tính</th><th>Tổng / Xuất</th><th>Trạng thái</th><th>Thao tác</th>
             </tr>
           </thead>
           <tbody>
@@ -212,6 +253,11 @@ export default function App() {
                 <td>{request.quantity}</td>
                 <td>{request.modifyCount}/3</td>
                 <td>{money(request.baseAmount + request.addedAmount)}</td>
+                <td>
+                  {request.status === "ISSUED"
+                    ? `${money(request.totalAmount)} (${request.deliveryType}, ${request.issuedDate})`
+                    : "-"}
+                </td>
                 <td>{STATUS_LABELS[request.status] || request.status}</td>
                 <td className="actions-cell">
                   {request.status === "PENDING" && (
@@ -220,6 +266,11 @@ export default function App() {
                   {(request.status === "PENDING" || request.status === "APPROVED") && (
                     <button type="button" className="secondary" onClick={() => openIncreaseForm(request)}>
                       Tăng SL
+                    </button>
+                  )}
+                  {request.status === "APPROVED" && (
+                    <button type="button" onClick={() => openIssueForm(request)}>
+                      Xuất kho
                     </button>
                   )}
                   <button type="button" className="secondary" onClick={() => handleOpenHistory(request)}>
@@ -231,6 +282,23 @@ export default function App() {
           </tbody>
         </table>
       </div>
+
+      {issueTarget && (
+        <div className="card">
+          <h3>Xuất kho yêu cầu #{issueTarget.id} ({issueTarget.material?.name})</h3>
+          <p className="meta">
+            Số lượng xuất: {issueTarget.quantity} · Tồn kho hiện tại: {issueTarget.material?.stockQuantity} · Tạm tính: {money(issueTarget.baseAmount + issueTarget.addedAmount)}
+          </p>
+          <form className="filter-row" onSubmit={handleIssueSubmit}>
+            <select value={deliveryTypeInput} onChange={(e) => setDeliveryTypeInput(e.target.value)}>
+              <option value="PICKUP">PICKUP – Tự nhận tại kho</option>
+              <option value="DOOR">DOOR – Giao tận phòng ban</option>
+            </select>
+            <button type="submit">Xác nhận xuất kho</button>
+            <button type="button" className="secondary" onClick={() => setIssueTarget(null)}>Hủy</button>
+          </form>
+        </div>
+      )}
 
       {increaseTarget && (
         <div className="card">
@@ -286,6 +354,45 @@ export default function App() {
           )}
         </div>
       )}
+
+      <div className="card">
+        <div className="card-header">
+          <h3>Báo cáo xuất kho theo tháng</h3>
+          <div className="filter-row" style={{ marginBottom: 0 }}>
+            <input
+              type="month"
+              aria-label="Tháng báo cáo"
+              value={reportMonth}
+              onChange={(e) => handleReportMonthChange(e.target.value)}
+            />
+            <button type="button" onClick={() => handleReportMonthChange(reportMonth)}>Xem báo cáo</button>
+          </div>
+        </div>
+        {report && (
+          <>
+            <table>
+              <thead>
+                <tr>
+                  <th>Loại vật tư</th><th>Số yêu cầu đã xuất</th><th>Tổng số lượng đã xuất</th><th>Tổng tiền</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.categories.map((row) => (
+                  <tr key={row.category}>
+                    <td>{CATEGORY_LABELS[row.category] || row.category} ({row.category})</td>
+                    <td>{row.requestCount}</td>
+                    <td>{row.totalQuantity}</td>
+                    <td>{money(row.totalAmount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="meta" style={{ marginTop: 10, marginBottom: 0 }}>
+              Tổng tháng {report.month}: <strong>{report.totalRequests}</strong> yêu cầu · Tổng tiền: <strong>{money(report.totalAmount)}</strong>
+            </p>
+          </>
+        )}
+      </div>
     </div>
   );
 }

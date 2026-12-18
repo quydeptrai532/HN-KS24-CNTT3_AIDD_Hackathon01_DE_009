@@ -2,8 +2,10 @@ package com.stockroom.service;
 
 import com.stockroom.dto.CreateIssueRequest;
 import com.stockroom.exception.ApiException;
+import com.stockroom.model.DeliveryType;
 import com.stockroom.model.IssueRequest;
 import com.stockroom.model.Material;
+import com.stockroom.model.MaterialCategory;
 import com.stockroom.model.QuantityIncreaseLog;
 import com.stockroom.model.RequestStatus;
 import com.stockroom.repository.IssueRequestRepository;
@@ -14,6 +16,8 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
@@ -27,6 +31,10 @@ public class IssueRequestService {
   public static final int MAX_ADDED_UNITS = 60;
   public static final int FULL_PRICE_UNITS = 20;
   public static final int SECOND_TIER_LAST_UNIT = 40;
+  public static final int HANDLING_FEE_PERCENT = 2;
+  public static final int MIN_HANDLING_FEE = 10_000;
+  public static final int DOOR_DELIVERY_FEE = 30_000;
+  public static final int FREE_DELIVERY_THRESHOLD = 1_500_000;
 
   private final IssueRequestRepository issueRequestRepository;
   private final MaterialRepository materialRepository;
@@ -225,5 +233,104 @@ public class IssueRequestService {
 
     List<QuantityIncreaseLog> history = quantityIncreaseLogRepository.findByRequestIdOrderByIdAsc(requestId);
     return Map.of("request", saved, "fee", fee, "history", history);
+  }
+
+  /** 2% of subtotal floored to the nearest 1,000 VND, with a 10,000 VND minimum. */
+  public static int calculateHandlingFee(int subtotal) {
+    long twoPercent = ((long) subtotal * HANDLING_FEE_PERCENT) / 100;
+    int floored = (int) ((twoPercent / 1000) * 1000);
+    return Math.max(MIN_HANDLING_FEE, floored);
+  }
+
+  /** DOOR costs 30,000 VND below 1,500,000 VND and is free at or above 1,500,000 VND; PICKUP is free. */
+  public static int calculateDeliveryFee(DeliveryType deliveryType, int subtotal) {
+    if (deliveryType == DeliveryType.DOOR && subtotal < FREE_DELIVERY_THRESHOLD) {
+      return DOOR_DELIVERY_FEE;
+    }
+    return 0;
+  }
+
+  @Transactional
+  public IssueRequest issueRequest(Long requestId, String rawDeliveryType) {
+    IssueRequest request = findRequest(requestId);
+    if (request.getStatus() != RequestStatus.APPROVED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only APPROVED requests can be issued");
+    }
+
+    DeliveryType deliveryType = DeliveryType.PICKUP;
+    if (rawDeliveryType != null && !rawDeliveryType.isBlank()) {
+      try {
+        deliveryType = DeliveryType.valueOf(rawDeliveryType);
+      } catch (IllegalArgumentException ex) {
+        throw new ApiException(HttpStatus.BAD_REQUEST, "deliveryType must be PICKUP or DOOR");
+      }
+    }
+
+    Material material = request.getMaterial();
+    if (request.getQuantity() > material.getStockQuantity()) {
+      throw new ApiException(
+          HttpStatus.CONFLICT,
+          "Not enough stock to issue this request (requested "
+              + request.getQuantity()
+              + ", available "
+              + material.getStockQuantity()
+              + ")");
+    }
+
+    int subtotal = request.getBaseAmount() + request.getAddedAmount();
+    int handlingFee = calculateHandlingFee(subtotal);
+    int deliveryFee = calculateDeliveryFee(deliveryType, subtotal);
+    int totalAmount = subtotal + handlingFee + deliveryFee;
+
+    material.setStockQuantity(material.getStockQuantity() - request.getQuantity());
+    materialRepository.save(material);
+
+    request.setDeliveryType(deliveryType);
+    request.setHandlingFee(handlingFee);
+    request.setDeliveryFee(deliveryFee);
+    request.setTotalAmount(totalAmount);
+    request.setStatus(RequestStatus.ISSUED);
+    request.setIssuedDate(getToday());
+    return issueRequestRepository.save(request);
+  }
+
+  public Map<String, Object> getMonthlyReport(String rawMonth) {
+    YearMonth targetMonth = parseStrictMonth(rawMonth, "month");
+    List<IssueRequest> issuedInMonth = issueRequestRepository.findAllByOrderByIdAsc().stream()
+        .filter(r -> r.getStatus() == RequestStatus.ISSUED)
+        .filter(r -> r.getIssuedDate() != null && YearMonth.from(r.getIssuedDate()).equals(targetMonth))
+        .toList();
+
+    Map<MaterialCategory, int[]> accumulators = new EnumMap<>(MaterialCategory.class);
+    for (MaterialCategory category : MaterialCategory.values()) {
+      accumulators.put(category, new int[] {0, 0, 0});
+    }
+
+    int totalRequests = 0;
+    int totalAmount = 0;
+    for (IssueRequest r : issuedInMonth) {
+      int[] stats = accumulators.get(r.getMaterial().getCategory());
+      stats[0] += 1;
+      stats[1] += r.getQuantity();
+      stats[2] += r.getTotalAmount();
+      totalRequests += 1;
+      totalAmount += r.getTotalAmount();
+    }
+
+    List<Map<String, Object>> categories = new ArrayList<>();
+    for (MaterialCategory category : List.of(MaterialCategory.OFFICE, MaterialCategory.CLEANING, MaterialCategory.IT)) {
+      int[] stats = accumulators.get(category);
+      categories.add(Map.of(
+          "category", category.name(),
+          "requestCount", stats[0],
+          "totalQuantity", stats[1],
+          "totalAmount", stats[2]));
+    }
+
+    return Map.of(
+        "month", targetMonth.toString(),
+        "categories", categories,
+        "totalRequests", totalRequests,
+        "totalAmount", totalAmount);
   }
 }
